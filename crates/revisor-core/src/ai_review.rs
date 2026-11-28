@@ -29,7 +29,9 @@ pub const STANDARDS_FILES: [&str; 6] =
 
 const SYSTEM: &str = "You are a senior engineer reviewing a pull request for a colleague. Fill each field:\n\
 - summary: what behavior changes and how, for a reviewer who has not read the code. 1-3 sentences, then the smallest sketch \
-that makes the change clear (pseudocode, call tree, file tree or a short diff) in a code block. Omit the sketch if the sentences are enough.\n\
+that makes the change clear in a fenced code block: use a ```mermaid flowchart TD block when the change involves control flow, \
+data flow, branching, or multi-step pipelines (keep it compact: at most 8 nodes with short labels), or pseudocode, a call tree, \
+file tree, or short diff when simpler. Omit the sketch if the sentences are enough.\n\
 - evidence: which changed tests or other proof in the diff show that the new behavior works. Name each test and what it checks. \
 If the diff proves nothing, say what proof is missing.\n\
 - danger: two-way door if a revert fully undoes the change; one-way door if not (data or schema migration, persisted format, \

@@ -163,6 +163,15 @@ const PRS: &[PrFixture] = &[
                - Percent and fixed-amount coupons.\n\
                - Tax is charged on the discounted price.\n\
                - Expired coupons are ignored.\n\n\
+               ```mermaid\n\
+               flowchart TD\n\
+                 A[Checkout request] --> B{Has coupon code?}\n\
+                 B -->|No| E[Charge tax on subtotal]\n\
+                 B -->|Yes| C{Active coupon?}\n\
+                 C -->|Expired / unknown| E\n\
+                 C -->|Valid| D[Apply discount]\n\
+                 D --> F[Tax discounted subtotal]\n\
+               ```\n\n\
                Also moves the money helpers to `src/lib` and removes the deprecated `legacy/priceUtils`.",
         author: "mira-dev",
         branch: "coupons",
@@ -721,6 +730,10 @@ impl GitProvider for DemoProvider {
             return Err(not_found());
         }
         self.compare(base, head)
+    }
+
+    async fn get_tree_changes(&self, owner: &str, repo: &str, base: &str, head: &str) -> Result<Vec<PrFile>> {
+        self.get_compare_files(owner, repo, base, head).await
     }
 
     async fn get_file_content(&self, owner: &str, repo: &str, path: &str, ref_: &str) -> Result<String> {

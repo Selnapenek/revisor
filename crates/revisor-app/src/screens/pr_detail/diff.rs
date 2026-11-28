@@ -786,6 +786,8 @@ impl DiffView {
                 let message = match (loading, error) {
                     (true, _) => "Loading diff…".to_string(),
                     (false, Some(e)) => format!("Could not load diff: {e}"),
+                    // GitHub sends no line counts for the files past its file cap.
+                    (false, None) if file.additions + file.deletions == 0 => "Diff not loaded".to_string(),
                     (false, None) => format!("Large diff not shown (+{} −{})", file.additions, file.deletions),
                 };
                 v_flex()
@@ -1182,7 +1184,7 @@ impl DiffView {
         };
         let unsearched = model.visible.iter().filter(|&&i| model.files[i].is_large()).count();
         if !query.is_empty() && unsearched > 0 {
-            count += &format!(" · {unsearched} large not searched");
+            count += &format!(" · {unsearched} not loaded, not searched");
         }
         let step = |id: &'static str, icon: IconName, tooltip: &'static str, forward: bool| {
             Button::new(id)

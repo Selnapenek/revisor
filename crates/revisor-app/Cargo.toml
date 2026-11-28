@@ -17,6 +17,7 @@ reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.7" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 base64 = "0.22"
 tempfile = "3"
+merman = { version = "0.11", default-features = false, features = ["svg", "diagram-flowchart"] }
 
 # In-app video playback: AVPlayer decodes, GPUI's `surface` draws the CVPixelBuffers.
 [target.'cfg(target_os = "macos")'.dependencies]

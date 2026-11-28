@@ -5,6 +5,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Non-success HTTP status from the REST API; callers downcast it to explain the status.
 #[derive(Debug)]
@@ -264,6 +265,17 @@ impl GithubProvider {
         }
     }
 
+    /// One Git tree, or an empty tree when a directory exists on one side only. A recursive listing holds
+    /// every file below the tree, unless GitHub truncates it (100,000 entries or 7 MB).
+    async fn get_tree(&self, owner: &str, repo: &str, sha: Option<&str>, recursive: bool) -> Result<GhTree> {
+        let Some(sha) = sha else {
+            return Ok(GhTree::default());
+        };
+        // Each value of `recursive` turns recursion on, so a one-level listing omits the parameter.
+        let query = if recursive { "?recursive=1" } else { "" };
+        self.get(&format!("https://api.github.com/repos/{owner}/{repo}/git/trees/{sha}{query}")).await
+    }
+
     /// Check if response has a next page via Link header
     fn has_next_page(headers: &reqwest::header::HeaderMap) -> bool {
         headers
@@ -486,6 +498,84 @@ impl From<GhCommit> for Commit {
 #[derive(Deserialize)]
 struct GhCompareResponse {
     files: Option<Vec<GhPrFile>>,
+}
+
+#[derive(Deserialize)]
+struct GhMergeBase {
+    merge_base_commit: GhCommitParent,
+}
+
+/// GitHub Git tree response
+#[derive(Deserialize, Default)]
+struct GhTree {
+    tree: Vec<GhTreeEntry>,
+    /// A recursive listing passed the size limit of GitHub: entries are missing.
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct GhTreeEntry {
+    path: String,
+    mode: String,
+    #[serde(rename = "type")]
+    kind: String,
+    sha: String,
+}
+
+/// Directories that still need their own comparison: path prefix, old tree, new tree.
+type PendingTrees = Vec<(String, Option<String>, Option<String>)>;
+
+/// Compare two listings of one directory and record the files that differ.
+/// A `whole` listing holds every file below the directory. If it does not, the directories that differ go to `pending`.
+fn diff_trees(
+    prefix: &str,
+    old: Vec<GhTreeEntry>,
+    new: Vec<GhTreeEntry>,
+    whole: bool,
+    changes: &mut Vec<PrFile>,
+    pending: &mut PendingTrees,
+) {
+    // A path can change between a file and a directory, so compare the two kinds apart.
+    let split = |entries: Vec<GhTreeEntry>| {
+        let (dirs, files): (Vec<_>, Vec<_>) = entries.into_iter().partition(|e| e.kind == "tree");
+        let by_path = |entries: Vec<GhTreeEntry>| -> BTreeMap<String, (String, String)> {
+            entries.into_iter().map(|e| (e.path, (e.sha, e.mode))).collect()
+        };
+        (by_path(dirs), by_path(files))
+    };
+    let ((old_dirs, mut old_files), (new_dirs, new_files)) = (split(old), split(new));
+    let mut change = |path: String, sha: String, status: &str| {
+        changes.push(PrFile {
+            sha,
+            filename: format!("{prefix}{path}"),
+            previous_filename: None,
+            status: status.into(),
+            additions: 0,
+            deletions: 0,
+            patch: None,
+        })
+    };
+    for (path, new_file) in new_files {
+        match old_files.remove(&path) {
+            Some(old_file) if old_file == new_file => {}
+            Some(_) => change(path, new_file.0, "modified"),
+            None => change(path, new_file.0, "added"),
+        }
+    }
+    for (path, old_file) in old_files {
+        change(path, old_file.0, "removed");
+    }
+    if whole {
+        return;
+    }
+    let paths: BTreeSet<&String> = old_dirs.keys().chain(new_dirs.keys()).collect();
+    for path in paths {
+        let (old, new) = (old_dirs.get(path), new_dirs.get(path));
+        if old != new {
+            pending.push((format!("{prefix}{path}/"), old.map(|d| d.0.clone()), new.map(|d| d.0.clone())));
+        }
+    }
 }
 
 impl From<GhSearchIssueItem> for PullRequest {
@@ -1265,6 +1355,41 @@ impl GitProvider for GithubProvider {
         Ok(result.files.unwrap_or_default().into_iter().map(Into::into).collect())
     }
 
+    async fn get_tree_changes(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<PrFile>> {
+        // GitHub shows the changes from the merge base, not from the tip of the base branch.
+        let url = format!(
+            "https://api.github.com/repos/{}/{}/compare/{}...{}?per_page=1",
+            owner, repo, base, head
+        );
+        let compare: GhMergeBase = self.get(&url).await?;
+
+        let mut changes = Vec::new();
+        let mut pending: PendingTrees =
+            vec![(String::new(), Some(compare.merge_base_commit.sha), Some(head.to_string()))];
+        while let Some((prefix, old, new)) = pending.pop() {
+            let (mut old_tree, mut new_tree) = tokio::try_join!(
+                self.get_tree(owner, repo, old.as_deref(), true),
+                self.get_tree(owner, repo, new.as_deref(), true),
+            )?;
+            let whole = !old_tree.truncated && !new_tree.truncated;
+            if !whole {
+                // Too large for one response: read this level only, then compare each changed directory by itself.
+                (old_tree, new_tree) = tokio::try_join!(
+                    self.get_tree(owner, repo, old.as_deref(), false),
+                    self.get_tree(owner, repo, new.as_deref(), false),
+                )?;
+            }
+            diff_trees(&prefix, old_tree.tree, new_tree.tree, whole, &mut changes, &mut pending);
+        }
+        Ok(changes)
+    }
+
     async fn get_file_content(
         &self,
         owner: &str,
@@ -1431,6 +1556,78 @@ fn review_comment_from_graphql(node: &serde_json::Value, side: &str) -> Result<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tree(entries: &[(&str, &str, &str, &str)]) -> Vec<GhTreeEntry> {
+        let entry = |&(path, kind, mode, sha): &(&str, &str, &str, &str)| GhTreeEntry {
+            path: path.into(),
+            mode: mode.into(),
+            kind: kind.into(),
+            sha: sha.into(),
+        };
+        entries.iter().map(entry).collect()
+    }
+
+    fn statuses(changes: &[PrFile]) -> Vec<(&str, &str)> {
+        changes.iter().map(|c| (c.filename.as_str(), c.status.as_str())).collect()
+    }
+
+    #[test]
+    fn diff_trees_lists_changed_files_of_a_whole_listing() {
+        let old = tree(&[
+            ("same.rs", "blob", "100644", "1"),
+            ("edit.rs", "blob", "100644", "2"),
+            ("gone.rs", "blob", "100644", "3"),
+            ("run.sh", "blob", "100644", "4"),
+            ("dir", "tree", "040000", "5"),
+            ("dir/kept.rs", "blob", "100644", "6"),
+        ]);
+        let new = tree(&[
+            ("same.rs", "blob", "100644", "1"),
+            ("edit.rs", "blob", "100644", "20"),
+            ("run.sh", "blob", "100755", "4"),
+            ("dir", "tree", "040000", "50"),
+            ("dir/kept.rs", "blob", "100644", "6"),
+            ("dir/new.rs", "blob", "100644", "7"),
+        ]);
+        let (mut changes, mut pending) = (Vec::new(), Vec::new());
+        diff_trees("", old, new, true, &mut changes, &mut pending);
+        assert_eq!(
+            statuses(&changes),
+            [("dir/new.rs", "added"), ("edit.rs", "modified"), ("run.sh", "modified"), ("gone.rs", "removed")]
+        );
+        // The whole listing already holds the files of `dir`.
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn diff_trees_queues_changed_directories_of_a_one_level_listing() {
+        let old = tree(&[
+            ("same", "tree", "040000", "1"),
+            ("edit", "tree", "040000", "2"),
+            ("gone", "tree", "040000", "3"),
+            ("swap", "blob", "100644", "4"),
+        ]);
+        let new = tree(&[
+            ("same", "tree", "040000", "1"),
+            ("edit", "tree", "040000", "20"),
+            ("made", "tree", "040000", "5"),
+            ("swap", "tree", "040000", "6"),
+        ]);
+        let (mut changes, mut pending) = (Vec::new(), Vec::new());
+        diff_trees("src/", old, new, false, &mut changes, &mut pending);
+        // A file that became a directory: the file is removed, the directory is compared as new.
+        assert_eq!(statuses(&changes), [("src/swap", "removed")]);
+        let dir = |path: &str, old: Option<&str>, new: Option<&str>| (path.to_string(), old.map(String::from), new.map(String::from));
+        assert_eq!(
+            pending,
+            [
+                dir("src/edit/", Some("2"), Some("20")),
+                dir("src/gone/", Some("3"), None),
+                dir("src/made/", None, Some("5")),
+                dir("src/swap/", None, Some("6")),
+            ]
+        );
+    }
 
     #[test]
     fn pr_search_query_includes_text_state_and_filters() {

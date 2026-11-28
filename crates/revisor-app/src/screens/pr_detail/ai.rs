@@ -4,7 +4,7 @@
 
 use super::state::{PrEvent, PrModel, ScrollTarget};
 use crate::ai_runs::{self, Finished};
-use crate::{backend, theme, video};
+use crate::{backend, flowchart, theme, video};
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -409,7 +409,7 @@ impl AiPanel {
                     .child(link),
             )
             .when(!comment.rule.is_empty(), |el| el.child(div().text_color(theme.muted_foreground).child(comment.rule.clone())))
-            .child(TextView::markdown(("ai-comment", index), comment.body.clone()))
+            .child(TextView::markdown(("ai-comment", index), comment.body.clone()).plugin(flowchart::Flowcharts))
             .child(
                 h_flex()
                     .gap_1()
@@ -536,8 +536,8 @@ impl AiPanel {
             v_flex().gap_0p5().items_start().child(title).child(div().text_color(muted).child(group.summary.clone()))
         }));
         let details = v_flex()
-            .child(Self::section("Evidence", TextView::markdown("ai-evidence", review.evidence.clone()), cx))
-            .child(Self::section("Spec", TextView::markdown("ai-spec", review.spec.note.clone()), cx))
+            .child(Self::section("Evidence", TextView::markdown("ai-evidence", review.evidence.clone()).plugin(flowchart::Flowcharts), cx))
+            .child(Self::section("Spec", TextView::markdown("ai-spec", review.spec.note.clone()).plugin(flowchart::Flowcharts), cx))
             .child(Self::section(
                 "Standards check",
                 v_flex()
@@ -569,7 +569,7 @@ impl AiPanel {
                     short(&review.head_sha)
                 )))
             })
-            .child(Self::section("Summary", TextView::markdown("ai-summary", review.summary.clone()), cx))
+            .child(Self::section("Summary", TextView::markdown("ai-summary", review.summary.clone()).plugin(flowchart::Flowcharts), cx))
             .child(
                 v_flex()
                     .gap_1()
@@ -601,7 +601,12 @@ impl Render for AiPanel {
         let files_loading = m.files_loading;
         let body = m.pr.as_ref().and_then(|pr| pr.body.clone()).filter(|b| !b.trim().is_empty());
         let description = match body {
-            Some(body) => div().px_3().pb_3().text_sm().child(TextView::markdown("pr-description", body).plugin(video::Videos)).into_any_element(),
+            Some(body) => div()
+                .px_3()
+                .pb_3()
+                .text_sm()
+                .child(TextView::markdown("pr-description", body).plugin(video::Videos).plugin(flowchart::Flowcharts))
+                .into_any_element(),
             None => div().px_3().pb_3().text_color(theme.muted_foreground).child("No description.").into_any_element(),
         };
         let label = match (&self.review, self.is_current(cx)) {

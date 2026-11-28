@@ -1,5 +1,5 @@
 {
-  "summary": "Adds coupon codes to checkout. `findCoupon` looks a code up and drops expired ones, `discountFor` turns it into cents, and `cartTotals` subtracts the discount before tax is added. The money helpers move to `src/lib` and the deprecated `legacy/priceUtils` goes away.\n\n```\ncheckoutSummary(request)\n└─ findCoupon(couponCode)      new, src/coupons.ts\n└─ cartTotals(items, coupon)\n   └─ discountFor(coupon, subtotal)\n   └─ tax = subtotal * TAX_RATE  (rounding removed)\n```",
+  "summary": "Adds coupon codes to checkout. `findCoupon` looks a code up and drops expired ones, `discountFor` turns it into cents, and `cartTotals` subtracts the discount before tax is added. The money helpers move to `src/lib` and the deprecated `legacy/priceUtils` goes away.\n\n```mermaid\nflowchart TD\n  A[checkoutSummary] --> B[findCoupon]\n  B --> C[cartTotals]\n  C --> D[discountFor]\n  C --> E[tax = subtotal * TAX_RATE]\n```",
   "evidence": "`tests/coupons.test.ts` checks that active coupons are found, expired and unknown codes are ignored, and that a percent coupon takes the right share. `tests/cart.test.ts` checks a 10% coupon on a $25 cart, but its expected total (2450) taxes the full subtotal, so it locks in the tax bug below. No test covers a fixed coupon larger than the cart, lowercase codes, or fractional tax.",
   "danger": {
     "door": "two-way",

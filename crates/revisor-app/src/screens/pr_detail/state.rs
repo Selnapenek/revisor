@@ -3,7 +3,7 @@
 use crate::backend;
 use gpui_kit::*;
 use revisor_core::comments::{build_threads, CommentThread, Side};
-use revisor_core::diff::{diff_contents, fetch_pr_files, process_pr_files, search::CodeMatch, ProcessedFile};
+use revisor_core::diff::{diff_contents, fetch_compare_files, fetch_pr_files, search::CodeMatch, ProcessedFile};
 use revisor_core::provider::types::{
     Commit, IssueComment, PrReview, PullRequest, ReviewComment, ThreadResolutionInfo,
 };
@@ -458,8 +458,7 @@ impl PrModel {
         let (base, head) = (base.to_string(), head.to_string());
         let (o, r) = (self.owner.to_string(), self.repo.to_string());
         let fetch = backend::call(cx, move |s| async move {
-            let files = s.provider().await?.get_compare_files(&o, &r, &base, &head).await;
-            files.map(process_pr_files).map_err(backend::err)
+            fetch_compare_files(&*s.provider().await?, &o, &r, &base, &head).await
         });
         self.files_loading = true;
         // Replacing the task drops a request for an older selection.

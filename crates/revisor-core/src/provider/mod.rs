@@ -208,6 +208,17 @@ pub trait GitProvider: Send + Sync {
         head: &str,
     ) -> Result<Vec<PrFile>>;
 
+    /// Get every file that differs between two refs, from the merge base: paths and statuses only,
+    /// no patches or line counts, in no fixed order. A rename shows as a removed file and an added file.
+    /// Use it for the files past the caps of the list endpoints.
+    async fn get_tree_changes(
+        &self,
+        owner: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<PrFile>>;
+
     /// Get raw file content at a specific ref
     async fn get_file_content(
         &self,

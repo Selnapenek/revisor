@@ -5,6 +5,7 @@ mod app;
 mod appearance;
 mod backend;
 mod experimental;
+mod flowchart;
 mod screens;
 mod theme;
 mod update;
@@ -62,6 +63,7 @@ fn main() {
             update::init(cx);
             appearance::init(cx);
             experimental::init(cx);
+            flowchart::init(cx);
             screens::pr_detail::init(cx);
             screens::pr_list::init(cx);
 
