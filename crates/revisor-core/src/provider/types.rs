@@ -132,6 +132,9 @@ pub struct PrFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewComment {
     pub id: u64,
+    /// GraphQL node ID; edits and deletes of pending-review comments need it (REST returns 404 for them).
+    #[serde(default)]
+    pub node_id: String,
     pub path: String,
     pub line: Option<u64>,
     pub original_line: Option<u64>,

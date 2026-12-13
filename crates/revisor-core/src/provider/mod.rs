@@ -127,21 +127,10 @@ pub trait GitProvider: Send + Sync {
     ) -> Result<ReviewComment>;
 
     /// Update an existing review comment's body
-    async fn update_comment(
-        &self,
-        owner: &str,
-        repo: &str,
-        comment_id: u64,
-        body: &str,
-    ) -> Result<ReviewComment>;
+    async fn update_comment(&self, comment: &ReviewComment, body: &str) -> Result<ReviewComment>;
 
     /// Delete a review comment
-    async fn delete_comment(
-        &self,
-        owner: &str,
-        repo: &str,
-        comment_id: u64,
-    ) -> Result<()>;
+    async fn delete_comment(&self, comment: &ReviewComment) -> Result<()>;
 
     /// List repositories the authenticated user has access to
     async fn list_user_repos(

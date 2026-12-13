@@ -117,33 +117,6 @@ impl GithubProvider {
         response.json::<T>().await.context("Failed to parse response")
     }
 
-    async fn patch<T: serde::de::DeserializeOwned>(
-        &self,
-        url: &str,
-        body: &impl serde::Serialize,
-    ) -> Result<T> {
-        let response = self
-            .client
-            .patch(url)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(body)
-            .send()
-            .await
-            .context("Network request failed")?;
-
-        self.rate_limit.update_from_headers(response.headers());
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            bail!("GitHub API error {}: {}", status, body);
-        }
-
-        response.json::<T>().await.context("Failed to parse response")
-    }
-
     /// GET request that returns raw text (used for fetching file content)
     async fn get_raw(&self, url: &str) -> Result<String> {
         if self.rate_limit.should_throttle() {
@@ -614,6 +587,8 @@ impl From<GhSearchIssueItem> for PullRequest {
 #[derive(Deserialize)]
 struct GhReviewComment {
     id: u64,
+    #[serde(default)]
+    node_id: String,
     path: String,
     line: Option<u64>,
     original_line: Option<u64>,
@@ -728,6 +703,7 @@ impl From<GhReviewComment> for ReviewComment {
     fn from(c: GhReviewComment) -> Self {
         Self {
             id: c.id,
+            node_id: c.node_id,
             path: c.path,
             line: c.line,
             original_line: c.original_line,
@@ -977,7 +953,7 @@ impl GitProvider for GithubProvider {
                     thread {
                         comments(first: 1) {
                             nodes {
-                                databaseId path line originalLine diffHunk body
+                                id databaseId path line originalLine diffHunk body
                                 author { login avatarUrl }
                                 createdAt updatedAt url
                                 pullRequestReview { databaseId }
@@ -1136,33 +1112,34 @@ impl GitProvider for GithubProvider {
         })
     }
 
-    async fn update_comment(
-        &self,
-        owner: &str,
-        repo: &str,
-        comment_id: u64,
-        body: &str,
-    ) -> Result<ReviewComment> {
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/comments/{}",
-            owner, repo, comment_id
-        );
-        let payload = serde_json::json!({ "body": body });
-        let comment: GhReviewComment = self.patch(&url, &payload).await?;
-        Ok(comment.into())
+    // GraphQL, not REST: REST PATCH/DELETE on `pulls/comments/{id}` return 404 for pending-review comments.
+    async fn update_comment(&self, comment: &ReviewComment, body: &str) -> Result<ReviewComment> {
+        const MUTATION: &str = r#"
+            mutation($id: ID!, $body: String!) {
+                updatePullRequestReviewComment(input: { pullRequestReviewCommentId: $id, body: $body }) {
+                    pullRequestReviewComment { body updatedAt }
+                }
+            }
+        "#;
+        let variables = serde_json::json!({ "id": comment.node_id, "body": body });
+        let data = self.graphql(MUTATION, variables).await?;
+        let node = &data["updatePullRequestReviewComment"]["pullRequestReviewComment"];
+        let text = |key: &str| node[key].as_str().map(str::to_string);
+        Ok(ReviewComment {
+            body: text("body").unwrap_or_else(|| body.to_string()),
+            updated_at: text("updatedAt").unwrap_or_else(|| comment.updated_at.clone()),
+            ..comment.clone()
+        })
     }
 
-    async fn delete_comment(
-        &self,
-        owner: &str,
-        repo: &str,
-        comment_id: u64,
-    ) -> Result<()> {
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/pulls/comments/{}",
-            owner, repo, comment_id
-        );
-        self.delete_request(&url).await
+    async fn delete_comment(&self, comment: &ReviewComment) -> Result<()> {
+        const MUTATION: &str = r#"
+            mutation($id: ID!) {
+                deletePullRequestReviewComment(input: { id: $id }) { clientMutationId }
+            }
+        "#;
+        self.graphql(MUTATION, serde_json::json!({ "id": comment.node_id })).await?;
+        Ok(())
     }
 
     async fn search_pull_requests(
@@ -1536,6 +1513,7 @@ fn review_comment_from_graphql(node: &serde_json::Value, side: &str) -> Result<R
     let original_line = node["originalLine"].as_u64();
     Ok(ReviewComment {
         id,
+        node_id: text("id"),
         path: text("path"),
         line,
         original_line,
@@ -1667,6 +1645,7 @@ mod tests {
     #[test]
     fn review_comment_from_graphql_maps_fields() {
         let node = serde_json::json!({
+            "id": "PRRC_42",
             "databaseId": 42,
             "path": "a.rs",
             "line": 14,
@@ -1681,6 +1660,7 @@ mod tests {
         });
         let c = review_comment_from_graphql(&node, "LEFT").unwrap();
         assert_eq!(c.id, 42);
+        assert_eq!(c.node_id, "PRRC_42");
         assert_eq!(c.line, Some(14));
         assert_eq!(c.side.as_deref(), Some("LEFT"));
         assert_eq!(c.review_id, Some(7));

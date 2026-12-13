@@ -239,12 +239,12 @@ impl ThreadView {
     }
 
     fn open_edit(&mut self, comment: &ReviewComment, window: &mut Window, cx: &mut Context<Self>) {
-        let (id, original) = (comment.id, comment.body.clone());
+        let (id, comment) = (comment.id, comment.clone());
         let repo = self.model.read(cx).repo_name();
-        let (form, subscription) = CommentForm::open(&comment.body, "", "Save", repo, window, cx, move |this, form, event, window, cx| {
+        let (form, subscription) = CommentForm::open(&comment.body.clone(), "", "Save", repo, window, cx, move |this, form, event, window, cx| {
             match event {
-                CommentFormEvent::Submit(body) if *body != original => {
-                    let ((o, r, _), body) = (this.repo(cx), body.clone());
+                CommentFormEvent::Submit(body) if *body != comment.body => {
+                    let (comment, body) = (comment.clone(), body.clone());
                     let model = this.model.clone();
                     save_comment(
                         &model,
@@ -252,7 +252,7 @@ impl ThreadView {
                         "update comment",
                         window,
                         cx,
-                        move |s| async move { s.provider().await?.update_comment(&o, &r, id, &body).await.map_err(backend::err) },
+                        move |s| async move { s.provider().await?.update_comment(&comment, &body).await.map_err(backend::err) },
                         |this: &mut Self, _| this.editing = None,
                     );
                 }
@@ -264,10 +264,10 @@ impl ThreadView {
         cx.notify();
     }
 
-    fn confirm_delete(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_delete(&mut self, comment: ReviewComment, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let this = this.clone();
+            let (this, comment) = (this.clone(), comment.clone());
             alert
                 .confirm()
                 .title("Delete comment?")
@@ -275,19 +275,18 @@ impl ThreadView {
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
-                    this.update(cx, |this, cx| this.delete(id, window, cx)).ok();
+                    this.update(cx, |this, cx| this.delete(comment.clone(), window, cx)).ok();
                     true
                 })
         });
     }
 
-    fn delete(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let (o, r, _) = self.repo(cx);
-        let model = self.model.clone();
+    fn delete(&mut self, comment: ReviewComment, window: &mut Window, cx: &mut Context<Self>) {
+        let (model, id) = (self.model.clone(), comment.id);
         backend::spawn(
             window,
             cx,
-            move |s| async move { s.provider().await?.delete_comment(&o, &r, id).await.map_err(backend::err) },
+            move |s| async move { s.provider().await?.delete_comment(&comment).await.map_err(backend::err) },
             move |_, result, window, cx| match result {
                 Ok(()) => model.update(cx, |m, cx| m.remove_comment(id, cx)),
                 Err(e) => window.push_notification(Notification::error(format!("Failed to delete comment: {e}")), cx),
@@ -323,7 +322,7 @@ impl ThreadView {
         let theme = cx.theme();
         let editing = self.editing.as_ref().filter(|(id, ..)| *id == c.id).map(|(_, form, _)| form.clone());
         let url = c.html_url.clone();
-        let comment = c.clone();
+        let (comment, to_delete) = (c.clone(), c.clone());
         v_flex()
             .gap_1()
             .px_3()
@@ -352,7 +351,7 @@ impl ThreadView {
                                 .ghost()
                                 .xsmall()
                                 .label("Delete")
-                                .on_click(cx.listener(move |this, _, window, cx| this.confirm_delete(id, window, cx))),
+                                .on_click(cx.listener(move |this, _, window, cx| this.confirm_delete(to_delete.clone(), window, cx))),
                         )
                     })
                     .child(

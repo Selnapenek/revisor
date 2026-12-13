@@ -351,6 +351,7 @@ impl Store {
         let id = self.id();
         self.comments.push((pr, ReviewComment {
             id,
+            node_id: format!("PRRC_{id}"),
             path: path.into(),
             line: Some(line),
             original_line: Some(line),
@@ -375,6 +376,7 @@ impl Store {
         let id = self.id();
         let comment = ReviewComment {
             id,
+            node_id: format!("PRRC_{id}"),
             path: params.path,
             line,
             original_line: line,
@@ -642,15 +644,15 @@ impl GitProvider for DemoProvider {
         Ok(store.add(number, params, Some(parent.in_reply_to_id.unwrap_or(comment_id)), None))
     }
 
-    async fn update_comment(&self, _owner: &str, _repo: &str, comment_id: u64, body: &str) -> Result<ReviewComment> {
+    async fn update_comment(&self, comment: &ReviewComment, body: &str) -> Result<ReviewComment> {
         let mut store = self.store();
-        let comment = store.comment_mut(comment_id)?;
+        let comment = store.comment_mut(comment.id)?;
         (comment.body, comment.updated_at) = (body.into(), ago(0));
         Ok(comment.clone())
     }
 
-    async fn delete_comment(&self, _owner: &str, _repo: &str, comment_id: u64) -> Result<()> {
-        self.store().comments.retain(|(_, c)| c.id != comment_id);
+    async fn delete_comment(&self, comment: &ReviewComment) -> Result<()> {
+        self.store().comments.retain(|(_, c)| c.id != comment.id);
         Ok(())
     }
 

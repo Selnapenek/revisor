@@ -71,6 +71,7 @@ mod tests {
     fn c(id: u64, reply_to: Option<u64>, line: Option<u64>, side: &str, at: &str) -> ReviewComment {
         ReviewComment {
             id,
+            node_id: String::new(),
             path: "a.rs".into(),
             line,
             original_line: line.map(|l| l + 100),
