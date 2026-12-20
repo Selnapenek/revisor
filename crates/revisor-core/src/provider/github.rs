@@ -43,6 +43,45 @@ pub fn pr_load_error(e: &anyhow::Error, owner: &str, repo: &str, number: u64) ->
     }
 }
 
+/// A GitHub URL that private repositories serve only with the user's token.
+#[derive(Debug, PartialEq)]
+pub enum PrivateUrl<'a> {
+    /// Uploaded file: `github.com/user-attachments/assets/<id>`, or older
+    /// `github.com/<owner>/<repo>/assets/<user id>/<id>`.
+    Attachment,
+    /// File in a repository: `github.com/<owner>/<repo>/{blob,raw}/<ref>/<path>`
+    /// or `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`.
+    // ponytail: takes the first segment as the ref; a branch with `/` in its name does not resolve.
+    File { owner: &'a str, repo: &'a str, ref_: &'a str, path: &'a str },
+}
+
+pub fn private_url(url: &str) -> Option<PrivateUrl<'_>> {
+    let base = url.split(['?', '#']).next()?;
+    let (raw, rest) = match base.strip_prefix("https://raw.githubusercontent.com/") {
+        Some(rest) => (true, rest),
+        None => (false, base.strip_prefix("https://github.com/")?),
+    };
+    // `..` would move the API request built from these parts to another endpoint.
+    if rest.split('/').any(|seg| matches!(seg.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..")) {
+        return None;
+    }
+    let mut parts = rest.splitn(if raw { 4 } else { 5 }, '/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if owner == "user-attachments" && repo == "assets" {
+        return Some(PrivateUrl::Attachment);
+    }
+    if !raw {
+        match parts.next()? {
+            "assets" => return Some(PrivateUrl::Attachment),
+            "blob" | "raw" => {}
+            _ => return None,
+        }
+    }
+    let (ref_, path) = (parts.next()?, parts.next()?);
+    (!owner.is_empty() && !repo.is_empty() && !ref_.is_empty() && !path.is_empty())
+        .then_some(PrivateUrl::File { owner, repo, ref_, path })
+}
+
 pub struct GithubProvider {
     client: Client,
     token: String,
@@ -1425,31 +1464,47 @@ impl GitProvider for GithubProvider {
         Ok(asset.url)
     }
 
-    /// Private-repo attachments 404 without auth; with the token GitHub redirects to a
-    /// signed S3 URL that is valid for 5 minutes.
+    /// Private-repo files 404 without auth. Attachments: with the token GitHub redirects to a
+    /// signed S3 URL that is valid for 5 minutes. Repository files: the contents API returns a
+    /// `download_url` with a short-lived token.
     async fn resolve_attachment(&self, url: &str) -> Result<String> {
-        // Never send the token anywhere but github.com.
-        if !url.starts_with("https://github.com/") {
-            bail!("Not a GitHub attachment URL: {}", url);
-        }
-        let client = Client::builder()
-            .user_agent("Revisor/1.0.0")
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("Failed to create HTTP client")?;
-        let response = client
-            .get(url)
-            .header("Authorization", format!("token {}", self.token))
-            .send()
-            .await
-            .context("Network request failed")?;
-        let status = response.status();
-        match response.headers().get(reqwest::header::LOCATION).and_then(|l| l.to_str().ok()) {
-            Some(location) if status.is_redirection() => Ok(location.to_string()),
-            _ if status == reqwest::StatusCode::NOT_FOUND => {
-                bail!("GitHub did not find the attachment, or you have no access to its repository")
+        match private_url(url) {
+            Some(PrivateUrl::File { owner, repo, ref_, path }) => {
+                #[derive(Deserialize)]
+                struct Content {
+                    download_url: Option<String>,
+                }
+                let content: Content = self
+                    .get(&format!(
+                        "https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={}",
+                        urlencoding(ref_)
+                    ))
+                    .await?;
+                content.download_url.with_context(|| format!("Not a file: {url}"))
             }
-            _ => bail!("GitHub returned {} for the attachment", status),
+            Some(PrivateUrl::Attachment) => {
+                let client = Client::builder()
+                    .user_agent("Revisor/1.0.0")
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .context("Failed to create HTTP client")?;
+                // `private_url` checked that this is github.com.
+                let response = client
+                    .get(url)
+                    .header("Authorization", format!("token {}", self.token))
+                    .send()
+                    .await
+                    .context("Network request failed")?;
+                let status = response.status();
+                match response.headers().get(reqwest::header::LOCATION).and_then(|l| l.to_str().ok()) {
+                    Some(location) if status.is_redirection() => Ok(location.to_string()),
+                    _ if status == reqwest::StatusCode::NOT_FOUND => {
+                        bail!("GitHub did not find the attachment, or you have no access to its repository")
+                    }
+                    _ => bail!("GitHub returned {} for the attachment", status),
+                }
+            }
+            None => bail!("Not a GitHub attachment URL: {}", url),
         }
     }
 
@@ -1534,6 +1589,24 @@ fn review_comment_from_graphql(node: &serde_json::Value, side: &str) -> Result<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_urls() {
+        use PrivateUrl::*;
+        assert_eq!(private_url("https://github.com/user-attachments/assets/f2f3-e0b3"), Some(Attachment));
+        assert_eq!(private_url("https://github.com/acme/app/assets/123/1b2c"), Some(Attachment));
+        let file = Some(File { owner: "acme", repo: "app", ref_: "4f2a", path: "shots/a b.png" });
+        assert_eq!(private_url("https://github.com/acme/app/blob/4f2a/shots/a b.png?raw=true"), file);
+        assert_eq!(private_url("https://github.com/acme/app/raw/4f2a/shots/a b.png"), file);
+        assert_eq!(private_url("https://raw.githubusercontent.com/acme/app/4f2a/shots/a b.png"), file);
+        // Never send the token to another host, and never let the path leave the repository.
+        assert_eq!(private_url("https://github.com.evil.io/user-attachments/assets/x"), None);
+        assert_eq!(private_url("https://example.com/user-attachments/assets/x.mp4"), None);
+        assert_eq!(private_url("https://github.com/acme/app/blob/main/../../../user"), None);
+        assert_eq!(private_url("https://raw.githubusercontent.com/acme/app/main/%2E%2E/x"), None);
+        assert_eq!(private_url("https://github.com/acme/app/pull/1"), None);
+        assert_eq!(private_url("https://github.com/acme/app/blob/main"), None);
+    }
 
     fn tree(entries: &[(&str, &str, &str, &str)]) -> Vec<GhTreeEntry> {
         let entry = |&(path, kind, mode, sha): &(&str, &str, &str, &str)| GhTreeEntry {

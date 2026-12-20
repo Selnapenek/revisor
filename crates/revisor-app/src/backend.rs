@@ -20,8 +20,8 @@ pub fn init(cx: &mut App) {
     cx.set_global(Backend { runtime, state });
 }
 
-/// GPUI's HTTP client (`img(url)` in markdown). Private-repo GitHub attachments 404 without
-/// the user's token, so fetch those through a signed link from the provider instead.
+/// GPUI's HTTP client (`img(url)` in markdown). Private-repo GitHub files 404 without the
+/// user's token, so fetch those through a signed link from the provider instead.
 struct Attachments {
     inner: Arc<reqwest_client::ReqwestClient>,
     runtime: tokio::runtime::Handle,
@@ -42,7 +42,7 @@ impl HttpClient for Attachments {
         mut req: http_client::Request<AsyncBody>,
     ) -> Pin<Box<dyn Future<Output = http_client::Result<Response<AsyncBody>>> + Send>> {
         let url = req.uri().to_string();
-        if req.method() != Method::GET || !crate::video::is_github_attachment(&url) {
+        if req.method() != Method::GET || revisor_core::provider::github::private_url(&url).is_none() {
             return self.inner.send(req);
         }
         let state = self.state.clone();

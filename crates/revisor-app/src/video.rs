@@ -10,16 +10,13 @@ use gpui_kit::component::{
     *,
 };
 use crate::backend;
+use revisor_core::provider::github;
 use gpui_kit::{black, prelude::*, white, *};
 use std::{collections::HashMap, path::PathBuf};
 
-/// GitHub attachment URL. These load only with the user's token (private repos 404 without it).
-pub fn is_github_attachment(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
-    let Some(rest) = path.strip_prefix("https://github.com/") else { return false };
-    rest.starts_with("user-attachments/assets/")
-        // Older uploads: github.com/<owner>/<repo>/assets/<user id>/<uuid>
-        || rest.split('/').nth(2) == Some("assets")
+/// GitHub attachment URL: a bare one on its own line is a video (images use `<img>`).
+fn is_github_attachment(url: &str) -> bool {
+    github::private_url(url) == Some(github::PrivateUrl::Attachment)
 }
 
 /// Whether `url` alone on a line is a video: GitHub attachment URLs (images use `<img>`) or a video file.
@@ -139,7 +136,7 @@ impl VideoPlayer {
         if self.playback.is_none() {
             self.error = None;
             let local = cx.try_global::<LocalVideos>().and_then(|g| g.0.get(self.url.as_ref())).cloned();
-            if local.is_none() && is_github_attachment(&self.url) {
+            if local.is_none() && github::private_url(&self.url).is_some() {
                 // AVPlayer cannot send the token, so get a signed link first.
                 // ponytail: the link expires after 5 min; seeking in a longer video after that fails.
                 self.resolving = true;
@@ -455,7 +452,7 @@ mod mac {
 
 #[cfg(test)]
 mod tests {
-    use super::{clock, is_github_attachment, is_video_url, video_block};
+    use super::{clock, is_video_url, video_block};
 
     #[test]
     fn detects_video_urls() {
@@ -465,15 +462,6 @@ mod tests {
         assert!(!is_video_url("https://github.com/acme/app/pull/1"));
         assert!(!is_video_url("https://example.com/shot.png"));
         assert!(!is_video_url("http://example.com/demo.mp4"));
-    }
-
-    #[test]
-    fn only_github_attachments_get_the_token() {
-        assert!(is_github_attachment("https://github.com/user-attachments/assets/f2f3-e0b3"));
-        assert!(is_github_attachment("https://github.com/acme/app/assets/123/1b2c"));
-        assert!(!is_github_attachment("https://github.com.evil.io/user-attachments/assets/x"));
-        assert!(!is_github_attachment("https://example.com/user-attachments/assets/x.mp4"));
-        assert!(!is_github_attachment("https://github.com/acme/app/pull/1"));
     }
 
     #[test]
