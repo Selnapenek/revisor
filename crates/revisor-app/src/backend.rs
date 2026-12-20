@@ -1,8 +1,9 @@
 //! Bridge between GPUI's executor and the tokio runtime that `revisor-core` needs.
 
+use gpui_kit::http_client::{self, AsyncBody, HttpClient, Method, Response};
 use gpui_kit::*;
 use revisor_core::AppState;
-use std::{future::Future, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 pub struct Backend {
     runtime: tokio::runtime::Runtime,
@@ -14,7 +15,47 @@ impl Global for Backend {}
 pub fn init(cx: &mut App) {
     let runtime = tokio::runtime::Runtime::new().expect("Failed to start tokio runtime");
     let state = Arc::new(AppState::open().expect("Failed to initialize database"));
+    let http = Attachments { inner: Arc::new(reqwest_client::ReqwestClient::new()), runtime: runtime.handle().clone(), state: state.clone() };
+    cx.set_http_client(Arc::new(http));
     cx.set_global(Backend { runtime, state });
+}
+
+/// GPUI's HTTP client (`img(url)` in markdown). Private-repo GitHub attachments 404 without
+/// the user's token, so fetch those through a signed link from the provider instead.
+struct Attachments {
+    inner: Arc<reqwest_client::ReqwestClient>,
+    runtime: tokio::runtime::Handle,
+    state: Arc<AppState>,
+}
+
+impl HttpClient for Attachments {
+    fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
+        self.inner.user_agent()
+    }
+
+    fn proxy(&self) -> Option<&http_client::Url> {
+        self.inner.proxy()
+    }
+
+    fn send(
+        &self,
+        mut req: http_client::Request<AsyncBody>,
+    ) -> Pin<Box<dyn Future<Output = http_client::Result<Response<AsyncBody>>> + Send>> {
+        let url = req.uri().to_string();
+        if req.method() != Method::GET || !crate::video::is_github_attachment(&url) {
+            return self.inner.send(req);
+        }
+        let state = self.state.clone();
+        let signed = self.runtime.spawn(async move { state.provider().await?.resolve_attachment(&url).await.map_err(err) });
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            // Signed out or not found: try the plain URL, which works for public repos.
+            if let Some(uri) = signed.await.ok().and_then(Result::ok).and_then(|s| s.parse().ok()) {
+                *req.uri_mut() = uri;
+            }
+            inner.send(req).await
+        })
+    }
 }
 
 /// Run `f` on tokio. The returned future can be awaited on the GPUI side.

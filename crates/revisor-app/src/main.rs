@@ -41,7 +41,6 @@ impl AssetSource for AppAssets {
 fn main() {
     gpui_kit::application()
         .with_assets(AppAssets)
-        .with_http_client(std::sync::Arc::new(reqwest_client::ReqwestClient::new()))
         .run(|cx| {
             gpui_kit::init(cx);
             cx.text_system()

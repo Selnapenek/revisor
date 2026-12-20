@@ -14,7 +14,7 @@ use gpui_kit::{black, prelude::*, white, *};
 use std::{collections::HashMap, path::PathBuf};
 
 /// GitHub attachment URL. These load only with the user's token (private repos 404 without it).
-fn is_github_attachment(url: &str) -> bool {
+pub fn is_github_attachment(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
     let Some(rest) = path.strip_prefix("https://github.com/") else { return false };
     rest.starts_with("user-attachments/assets/")
