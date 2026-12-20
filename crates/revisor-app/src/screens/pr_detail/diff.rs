@@ -662,14 +662,14 @@ impl DiffView {
     }
 
     /// Primary button adds to the viewer's pending review (starting one if needed); the second posts at once.
+    /// GitHub rejects standalone comments while the viewer has a pending review (422), so that button is only shown without one.
     fn open_new_comment(&mut self, fi: usize, side: Side, line: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.open_new_comment_with_body(fi, side, line, "", window, cx);
     }
 
     fn open_new_comment_with_body(&mut self, fi: usize, side: Side, line: u64, body: &str, window: &mut Window, cx: &mut Context<Self>) {
         let reviewing = self.model.read(cx).pending_review.is_some();
-        let (primary, single) =
-            if reviewing { ("Add review comment", "Add single comment") } else { ("Start a review", "Comment") };
+        let (primary, single) = if reviewing { ("Add review comment", None) } else { ("Start a review", Some("Comment")) };
         let repo = self.model.read(cx).repo_name();
         let (form, subscription) =
             CommentForm::open(body, "Write a comment...", primary, repo, window, cx, move |this, form, event, window, cx| {
@@ -742,7 +742,7 @@ impl DiffView {
                     done,
                 );
             });
-        form.update(cx, |form, _| form.alt_label = Some(single));
+        form.update(cx, |form, _| form.alt_label = single);
         self.new_comment = Some(NewTarget { file: fi, side, anchor: line, end: line, pick_end: false, form, _subscription: subscription });
         self.rebuild(false, cx);
         cx.notify();

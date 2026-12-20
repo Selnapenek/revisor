@@ -87,6 +87,15 @@ pub trait GitProvider: Send + Sync {
         params: NewComment,
     ) -> Result<ReviewComment>;
 
+    /// Add a reply to an existing thread inside a pending review (both by GraphQL node ID).
+    /// While a review is pending, GitHub rejects a REST reply (422), so replies must go through the review.
+    async fn add_review_reply(
+        &self,
+        review_node_id: &str,
+        thread_node_id: &str,
+        body: &str,
+    ) -> Result<ReviewComment>;
+
     /// Get comments of one review (pending review comments included)
     async fn get_review_comments(
         &self,

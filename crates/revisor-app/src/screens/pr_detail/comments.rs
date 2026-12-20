@@ -211,14 +211,20 @@ impl ThreadView {
         (m.owner.to_string(), m.repo.to_string(), m.number)
     }
 
+    /// While the viewer has a pending review, GitHub rejects a direct reply (422), so the reply joins that review.
     fn open_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root_id;
-        let repo = self.model.read(cx).repo_name();
-        self.reply = Some(CommentForm::open("", "Write a reply...", "Reply", repo, window, cx, move |this, form, event, window, cx| {
+        let m = self.model.read(cx);
+        let thread_node = m.threads.iter().find(|t| t.root.id == root).and_then(|t| t.thread_node_id.clone());
+        let review_node = m.pending_review.as_ref().map(|p| p.node_id.clone());
+        let label = if review_node.is_some() { "Add review comment" } else { "Reply" };
+        let repo = m.repo_name();
+        self.reply = Some(CommentForm::open("", "Write a reply...", label, repo, window, cx, move |this, form, event, window, cx| {
             match event {
                 CommentFormEvent::Cancel | CommentFormEvent::SubmitAlt(_) => this.reply = None,
                 CommentFormEvent::Submit(body) => {
                     let ((o, r, n), body) = (this.repo(cx), body.clone());
+                    let (review_node, thread_node) = (review_node.clone(), thread_node.clone());
                     let model = this.model.clone();
                     save_comment(
                         &model,
@@ -227,7 +233,12 @@ impl ThreadView {
                         window,
                         cx,
                         move |s| async move {
-                            s.provider().await?.reply_to_comment(&o, &r, n, root, &body).await.map_err(backend::err)
+                            let p = s.provider().await?;
+                            match (review_node, thread_node) {
+                                (Some(review), Some(thread)) => p.add_review_reply(&review, &thread, &body).await,
+                                _ => p.reply_to_comment(&o, &r, n, root, &body).await,
+                            }
+                            .map_err(backend::err)
                         },
                         |this: &mut Self, _| this.reply = None,
                     );

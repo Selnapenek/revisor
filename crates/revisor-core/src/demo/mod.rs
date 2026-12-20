@@ -594,6 +594,22 @@ impl GitProvider for DemoProvider {
         Ok(store.add(pr, params, None, Some(id)))
     }
 
+    async fn add_review_reply(&self, review_node_id: &str, thread_node_id: &str, body: &str) -> Result<ReviewComment> {
+        let mut store = self.store();
+        let (pr, review) = store.reviews.iter().find(|(_, r)| r.node_id == review_node_id).map(|(n, r)| (*n, r.id)).ok_or_else(not_found)?;
+        let root = store.resolutions.iter().find(|(_, r)| r.thread_node_id == thread_node_id).map(|(_, r)| r.root_comment_id).ok_or_else(not_found)?;
+        let parent = store.comment_mut(root)?.clone();
+        let params = NewComment {
+            path: parent.path,
+            line: parent.line.or(parent.original_line).unwrap_or(1),
+            side: parent.side.unwrap_or_else(|| "RIGHT".into()),
+            body: body.into(),
+            commit_id: String::new(),
+            start_line: None,
+        };
+        Ok(store.add(pr, params, Some(root), Some(review)))
+    }
+
     async fn get_review_comments(&self, owner: &str, repo: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>> {
         self.fixture(owner, repo, number)?;
         Ok(self.store().comments.iter().filter(|(_, c)| c.review_id == Some(review_id)).map(|(_, c)| c.clone()).collect())
@@ -817,6 +833,16 @@ mod tests {
         let reviews = p.get_pr_reviews(OWNER, REPO, PR).await.unwrap();
         assert!(reviews.iter().any(|r| r.author_login == LOGIN && r.state == "APPROVED"));
         assert!(p.get_pr_comments(OWNER, REPO, PR).await.unwrap().iter().any(|c| c.author_login == LOGIN));
+    }
+
+    #[tokio::test]
+    async fn reply_during_pending_review_joins_the_review() {
+        let p = DemoProvider::new();
+        let thread = p.get_thread_resolutions(OWNER, REPO, PR).await.unwrap().into_iter().next().unwrap();
+        let pending = p.create_pending_review(OWNER, REPO, PR, "head").await.unwrap();
+        let reply = p.add_review_reply(&pending.node_id, &thread.thread_node_id, "x").await.unwrap();
+        assert_eq!(reply.review_id, Some(pending.id));
+        assert_eq!(reply.in_reply_to_id, Some(thread.root_comment_id));
     }
 
     #[test]

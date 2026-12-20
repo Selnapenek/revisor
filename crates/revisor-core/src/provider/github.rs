@@ -1020,6 +1020,39 @@ impl GitProvider for GithubProvider {
         review_comment_from_graphql(node, &params.side)
     }
 
+    async fn add_review_reply(
+        &self,
+        review_node_id: &str,
+        thread_node_id: &str,
+        body: &str,
+    ) -> Result<ReviewComment> {
+        const MUTATION: &str = r#"
+            mutation($input: AddPullRequestReviewThreadReplyInput!) {
+                addPullRequestReviewThreadReply(input: $input) {
+                    comment {
+                        id databaseId path line originalLine diffHunk body
+                        author { login avatarUrl }
+                        createdAt updatedAt url
+                        pullRequestReview { databaseId }
+                        replyTo { databaseId }
+                    }
+                }
+            }
+        "#;
+
+        let input = serde_json::json!({
+            "pullRequestReviewId": review_node_id,
+            "pullRequestReviewThreadId": thread_node_id,
+            "body": body,
+        });
+        let data = self.graphql(MUTATION, serde_json::json!({ "input": input })).await?;
+        let node = &data["addPullRequestReviewThreadReply"]["comment"];
+        let mut comment = review_comment_from_graphql(node, "RIGHT")?;
+        // Thread grouping uses the reply target; the side of a reply is not used.
+        comment.in_reply_to_id = node["replyTo"]["databaseId"].as_u64();
+        Ok(comment)
+    }
+
     async fn get_review_comments(
         &self,
         owner: &str,
