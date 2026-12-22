@@ -168,13 +168,41 @@ impl SettingsScreen {
         agent.checking_auth = true;
         cx.notify();
         self._auth_refresh = Some(backend::spawn(window, cx,
-            move |_| async move {
-                tokio::task::spawn_blocking(move || agent::auth_status(backend)).await.map_err(backend::err)
+            move |state| async move {
+                let (info, auth, models) = tokio::task::spawn_blocking(move || {
+                    let info = agent::cli_info(backend);
+                    let auth = info.as_ref().and_then(|_| agent::auth_status(backend));
+                    (info, auth, agent::models(backend))
+                }).await.map_err(backend::err)?;
+                let name = backend.executable();
+                let db = state.cache.lock().await;
+                let get = |kind| queries::get_setting(db.conn(), &format!("ai-{kind}:{name}"))
+                    .map(Option::unwrap_or_default).map_err(backend::err);
+                Ok((info, auth, models, get("model")?, get("effort")?))
             },
             move |this: &mut Self, result, _, cx| {
                 if let Some(agent) = this.ai_agents.iter_mut().find(|agent| agent.backend == backend) {
                     agent.checking_auth = false;
-                    agent.authenticated = result.ok().flatten();
+                    match result {
+                        Ok((info, auth, models, saved_model, saved_effort)) => {
+                            if let Some((path, version)) = info {
+                                agent.source = Some(path.display().to_string());
+                                agent.version = version;
+                            }
+                            agent.models = models;
+                            if agent.model.is_empty() {
+                                agent.model = saved_model;
+                            }
+                            if agent.effort.is_empty() {
+                                agent.effort = saved_effort;
+                            }
+                            agent.normalize();
+                            agent.authenticated = auth;
+                        }
+                        Err(_) => {
+                            agent.authenticated = None;
+                        }
+                    }
                     agent.auth_note = match agent.authenticated {
                         Some(true) => None,
                         Some(false) => Some("The CLI is not signed in yet.".into()),

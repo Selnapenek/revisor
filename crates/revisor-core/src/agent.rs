@@ -2,8 +2,10 @@
 //! The agent gets everything in the prompt and has no tools, so it cannot read or change files.
 
 use serde_json::Value;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -34,6 +36,215 @@ impl Backend {
     }
 }
 
+const PATH_MARKER: &str = "__REVISOR_PATH__";
+
+fn parse_marked_path(stdout: &[u8]) -> Vec<PathBuf> {
+    let text = String::from_utf8_lossy(stdout);
+    let Some((_, rest)) = text.split_once(PATH_MARKER) else { return Vec::new() };
+    let Some((raw, _)) = rest.split_once(PATH_MARKER) else { return Vec::new() };
+    std::env::split_paths(raw).filter(|p| !p.as_os_str().is_empty()).collect()
+}
+
+#[cfg(unix)]
+fn probe_shell_path() -> Vec<PathBuf> {
+    use std::io::Read as _;
+
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| Path::new(s).is_file())
+        .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/sh".into() });
+    let name = Path::new(&shell).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let script = if name == "fish" {
+        format!("printf '{PATH_MARKER}%s{PATH_MARKER}' (string join : $PATH)")
+    } else {
+        format!("printf '{PATH_MARKER}%s{PATH_MARKER}' \"$PATH\"")
+    };
+    let Ok(mut child) = std::process::Command::new(&shell)
+        .args(["-l", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Vec::new();
+            }
+        }
+    }
+    reader.join().map(|out| parse_marked_path(&out)).unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn shell_path_dirs() -> &'static [PathBuf] {
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(probe_shell_path)
+}
+
+#[cfg(not(unix))]
+fn shell_path_dirs() -> &'static [PathBuf] {
+    &[]
+}
+
+fn parse_semver(name: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = name.strip_prefix('v').unwrap_or(name).split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn resolve_nvm_default(nvm_dir: &Path) -> Option<String> {
+    let mut alias = std::fs::read_to_string(nvm_dir.join("alias/default")).ok()?.trim().to_string();
+    for _ in 0..8 {
+        if alias.is_empty() {
+            return None;
+        }
+        let target = nvm_dir.join("alias").join(&alias);
+        if let Ok(next) = std::fs::read_to_string(target) {
+            alias = next.trim().to_string();
+        } else {
+            break;
+        }
+    }
+    Some(alias.strip_prefix('v').unwrap_or(&alias).to_string())
+}
+
+fn version_matches_alias(version_name: &str, alias: &str) -> bool {
+    let version = version_name.strip_prefix('v').unwrap_or(version_name);
+    version == alias || version.strip_prefix(alias).is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn nvm_bin_dirs(nvm_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(nvm_dir.join("versions/node")) else { return Vec::new() };
+    let default = resolve_nvm_default(nvm_dir);
+    let mut versions: Vec<(bool, (u64, u64, u64), PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let bin = entry.path().join("bin");
+            if !bin.is_dir() {
+                return None;
+            }
+            let preferred = default.as_deref().is_some_and(|alias| version_matches_alias(&name, alias));
+            let semver = parse_semver(&name).unwrap_or((0, 0, 0));
+            Some((preferred, semver, bin))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    versions.into_iter().map(|(_, _, bin)| bin).collect()
+}
+
+fn fallback_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    if let Some(home) = &home {
+        dirs.push(home.join(".local/bin"));
+    }
+    #[cfg(unix)]
+    {
+        dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+        if let Some(home) = &home {
+            let nvm_dir = std::env::var_os("NVM_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".nvm"));
+            dirs.extend(nvm_bin_dirs(&nvm_dir));
+            dirs.extend([
+                home.join(".volta/bin"),
+                home.join(".local/share/fnm/aliases/default/bin"),
+                home.join("Library/Application Support/fnm/aliases/default/bin"),
+                home.join(".local/share/mise/shims"),
+                home.join(".asdf/shims"),
+                home.join(".nodenv/shims"),
+                home.join(".bun/bin"),
+                home.join(".npm-global/bin"),
+                home.join("Library/pnpm"),
+                home.join(".local/share/pnpm"),
+            ]);
+        }
+    }
+    dirs
+}
+
+fn dedup_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        if !dir.as_os_str().is_empty() && !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+fn symlink_dirs(executable: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut current = executable.to_path_buf();
+    for _ in 0..16 {
+        if let Some(parent) = current.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dirs.push(parent.to_path_buf());
+        }
+        let Ok(target) = std::fs::read_link(&current) else { break };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current.parent().map(|p| p.join(&target)).unwrap_or(target)
+        };
+    }
+    dirs
+}
+
+fn search_dirs() -> Vec<PathBuf> {
+    let env_dirs = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>());
+    dedup_dirs(env_dirs.chain(shell_path_dirs().iter().cloned()).chain(fallback_dirs()))
+}
+
+fn command_path_for(executable: &Path, base_dirs: &[PathBuf]) -> Option<OsString> {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let dirs: Vec<PathBuf> = dedup_dirs(
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .chain(symlink_dirs(executable))
+            .chain(base_dirs.iter().cloned()),
+    )
+    .into_iter()
+    .filter(|dir| !dir.to_string_lossy().contains(sep))
+    .collect();
+    std::env::join_paths(dirs).ok()
+}
+
+fn std_command(executable: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(executable);
+    if let Some(path) = command_path_for(executable, &search_dirs()) {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
+fn tokio_command(executable: &Path) -> Command {
+    let mut cmd = Command::new(executable);
+    if let Some(path) = command_path_for(executable, &search_dirs()) {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
 /// GUI apps do not get the login shell's PATH, so also look where the installers put the CLIs.
 fn executable_path(backend: Backend) -> Option<PathBuf> {
     let name = backend.executable();
@@ -43,14 +254,8 @@ fn executable_path(backend: Backend) -> Option<PathBuf> {
     } else {
         vec![name.to_string()]
     };
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join(".local/bin"));
-    std::env::var_os("PATH")
+    search_dirs()
         .into_iter()
-        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .chain(home)
-        .chain([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")])
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|path| path.is_file())
 }
@@ -62,7 +267,7 @@ pub fn installed() -> Vec<Backend> {
 /// The CLI selected from PATH or a standard installer directory.
 pub fn cli_info(backend: Backend) -> Option<(PathBuf, String)> {
     let path = executable_path(backend)?;
-    let version = std::process::Command::new(&path)
+    let version = std_command(&path)
         .arg("--version")
         .output()
         .ok()
@@ -80,15 +285,31 @@ pub fn auth_status(backend: Backend) -> Option<bool> {
         Backend::Claude => &["auth", "status", "--json"],
         Backend::Codex => &["login", "status"],
     };
-    let output = std::process::Command::new(path).args(args).output().ok()?;
-    parse_auth_status(backend, output.status.success(), &output.stdout)
+    let output = std_command(&path).args(args).output().ok()?;
+    parse_auth_status(backend, output.status.code(), &output.stdout, &output.stderr)
 }
 
-fn parse_auth_status(backend: Backend, success: bool, stdout: &[u8]) -> Option<bool> {
+fn parse_auth_status(backend: Backend, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Option<bool> {
     match backend {
         Backend::Claude => serde_json::from_slice::<Value>(stdout).ok()?["loggedIn"].as_bool(),
-        // Codex returns a failing status when there is no saved login.
-        Backend::Codex => Some(success),
+        // Codex exits 0 when logged in and 1 with "Not logged in" when signed out.
+        // Non-auth execution failures (e.g. exit 127 when `node` is missing) are unavailable, not signed out.
+        Backend::Codex => match code {
+            Some(0) => Some(true),
+            Some(126 | 127) | None => None,
+            Some(exit) => {
+                let out = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+                let err = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+                let unauthenticated = ["not logged in", "not signed in", "not authenticated"]
+                    .iter()
+                    .any(|needle| out.contains(needle) || err.contains(needle));
+                if unauthenticated || (exit == 1 && out.trim().is_empty() && err.trim().is_empty()) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        },
     }
 }
 
@@ -102,7 +323,13 @@ pub fn login_script(path: &Path, backend: Backend) -> String {
         Backend::Claude => "auth login",
         Backend::Codex => "login --device-auth",
     };
-    format!("#!/bin/zsh\nrm -f -- \"$0\"\n{} {args}\nstatus=$?\nprintf '\\nReturn to Revisor and select Check status.\\n'\nif [ \"$status\" -ne 0 ]; then printf 'Login exited with status %s.\\n' \"$status\"; fi\nprintf 'Press Return to close this window. '\nread -r reply\n", shell_quote(&path.to_string_lossy()))
+    let path_export = command_path_for(path, &search_dirs())
+        .map(|p| format!("export PATH={}:\"$PATH\"\n", shell_quote(&p.to_string_lossy())))
+        .unwrap_or_default();
+    format!(
+        "#!/bin/zsh\nrm -f -- \"$0\"\n{path_export}{} {args}\nstatus=$?\nprintf '\\nReturn to Revisor and select Check status.\\n'\nif [ \"$status\" -ne 0 ]; then printf 'Login exited with status %s.\\n' \"$status\"; fi\nprintf 'Press Return to close this window. '\nread -r reply\n",
+        shell_quote(&path.to_string_lossy())
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,7 +392,7 @@ pub fn models(backend: Backend) -> Vec<Model> {
             })
             .to_vec(),
         Backend::Codex => executable_path(backend)
-            .and_then(|exe| std::process::Command::new(exe).args(["debug", "models"]).output().ok())
+            .and_then(|exe| std_command(&exe).args(["debug", "models"]).output().ok())
             .map(|out| codex_models(&out.stdout))
             .unwrap_or_default(),
     }
@@ -263,7 +490,7 @@ pub async fn run(
         }
     };
     let start = Instant::now();
-    let mut child = Command::new(executable)
+    let mut child = tokio_command(&executable)
         .args(args)
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
@@ -351,11 +578,15 @@ mod tests {
 
     #[test]
     fn claude_auth_status_uses_logged_in_field() {
-        assert_eq!(parse_auth_status(Backend::Claude, true, br#"{"loggedIn":true}"#), Some(true));
-        assert_eq!(parse_auth_status(Backend::Claude, true, br#"{"loggedIn":false}"#), Some(false));
-        assert_eq!(parse_auth_status(Backend::Claude, true, b"invalid"), None);
-        assert_eq!(parse_auth_status(Backend::Codex, true, b""), Some(true));
-        assert_eq!(parse_auth_status(Backend::Codex, false, b""), Some(false));
+        assert_eq!(parse_auth_status(Backend::Claude, Some(0), br#"{"loggedIn":true}"#, b""), Some(true));
+        assert_eq!(parse_auth_status(Backend::Claude, Some(0), br#"{"loggedIn":false}"#, b""), Some(false));
+        assert_eq!(parse_auth_status(Backend::Claude, Some(0), b"invalid", b""), None);
+        assert_eq!(parse_auth_status(Backend::Codex, Some(0), b"", b"Logged in using ChatGPT\n"), Some(true));
+        assert_eq!(parse_auth_status(Backend::Codex, Some(1), b"", b"Not logged in\n"), Some(false));
+        assert_eq!(parse_auth_status(Backend::Codex, Some(1), b"", b""), Some(false));
+        assert_eq!(parse_auth_status(Backend::Codex, Some(127), b"", b"env: node: No such file or directory\n"), None);
+        assert_eq!(parse_auth_status(Backend::Codex, Some(2), b"", b"error: unrecognized subcommand\n"), None);
+        assert_eq!(parse_auth_status(Backend::Codex, None, b"", b""), None);
     }
 
     #[test]
@@ -363,7 +594,76 @@ mod tests {
         let path = Path::new("/tmp/it's codex/bin/codex");
         let script = login_script(path, Backend::Codex);
         assert!(script.contains("'/tmp/it'\\''s codex/bin/codex' login --device-auth"));
+        assert!(script.contains("export PATH="));
+        assert!(script.contains("/tmp/it'\\''s codex/bin"));
         assert!(script.contains("rm -f -- \"$0\""));
         assert!(login_script(Path::new("/tmp/claude"), Backend::Claude).contains("'/tmp/claude' auth login"));
+    }
+
+    #[test]
+    fn parse_marked_path_ignores_shell_noise() {
+        let out = b"welcome\n__REVISOR_PATH__/opt/homebrew/bin:/usr/bin__REVISOR_PATH__\nbye\n";
+        assert_eq!(parse_marked_path(out), vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/bin")]);
+        assert!(parse_marked_path(b"no marker here").is_empty());
+    }
+
+    #[test]
+    fn nvm_bin_dirs_prefers_default_alias_then_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nvm = tmp.path();
+        std::fs::create_dir_all(nvm.join("alias")).unwrap();
+        std::fs::write(nvm.join("alias/default"), "24\n").unwrap();
+        for ver in ["v23.11.1", "v24.9.0", "v24.23.0", "v26.5.0"] {
+            std::fs::create_dir_all(nvm.join("versions/node").join(ver).join("bin")).unwrap();
+        }
+        let dirs = nvm_bin_dirs(nvm);
+        let labels: Vec<_> = dirs
+            .iter()
+            .map(|p| p.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(labels, ["v24.23.0", "v24.9.0", "v26.5.0", "v23.11.1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_env_script_finds_co_located_interpreter_under_minimal_path() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_bin = tmp.path().join("nvm/v24/bin");
+        let pkg_bin = tmp.path().join("nvm/v24/lib/pkg/bin");
+        let local_bin = tmp.path().join("local/bin");
+        std::fs::create_dir_all(&runtime_bin).unwrap();
+        std::fs::create_dir_all(&pkg_bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let fake_node = runtime_bin.join("revisor-fake-node");
+        std::fs::write(&fake_node, "#!/bin/sh\necho ok-from-runtime\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = pkg_bin.join("codex.js");
+        std::fs::write(&script, "#!/usr/bin/env revisor-fake-node\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let nvm_link = runtime_bin.join("codex");
+        symlink("../lib/pkg/bin/codex.js", &nvm_link).unwrap();
+        let local_link = local_bin.join("codex");
+        symlink(&nvm_link, &local_link).unwrap();
+
+        // Minimal GUI PATH alone fails with exit 127.
+        let minimal_fail = std::process::Command::new(&local_link)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert_eq!(minimal_fail.status.code(), Some(127));
+
+        // Adding symlink-hop dirs resolves the co-located interpreter.
+        let resolved = command_path_for(&local_link, &[PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap();
+        let ok = std::process::Command::new(&local_link)
+            .env("PATH", resolved)
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+        assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "ok-from-runtime");
     }
 }
